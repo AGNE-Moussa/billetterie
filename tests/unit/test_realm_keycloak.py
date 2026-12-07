@@ -12,8 +12,10 @@ RACINE = Path(__file__).resolve().parents[2]
 REALM = RACINE / "infra" / "keycloak" / "realm-billetterie.json"
 VARIABLE = re.compile(r"\$\{[A-Z_]+\}")
 # Origine publique du front (BIL-F29) : http://localhost en local, https://<domaine> en démo.
+# BIL-017 : seconde origine, le front sur Vercel (localhost:5173 par défaut, comme Vite).
 URL_FRONT = "KEYCLOAK_URL_FRONT"
-ADRESSE_FRONT = re.compile(r"\$\{" + URL_FRONT + r"\}(/\*)?")
+URL_FRONT_VERCEL = "${KEYCLOAK_URL_FRONT_VERCEL:http://localhost:5173}"
+ADRESSE_FRONT = re.compile(r"\$\{" + URL_FRONT + r"(_VERCEL:http://localhost:5173)?\}(/\*)?")
 
 # Scopes métier (BIL-003, étape 2) et rôles qui peuvent les recevoir (plan BIL-003, Q1 et Q2).
 SCOPES_METIER = {"events:read", "events:write", "orders:read", "orders:write", "tickets:read"}
@@ -64,7 +66,10 @@ def test_roles_et_clients_attendus() -> None:
     clients = {client["clientId"]: client for client in realm["clients"]}
     assert clients["frontend"]["publicClient"] is True
     assert clients["frontend"]["attributes"]["pkce.code.challenge.method"] == "S256"
-    assert clients["frontend"]["redirectUris"] == ["${KEYCLOAK_URL_FRONT}/*"]
+    assert clients["frontend"]["redirectUris"] == [
+        "${KEYCLOAK_URL_FRONT}/*",
+        f"{URL_FRONT_VERCEL}/*",
+    ]
     assert clients["services"]["publicClient"] is False
     assert clients["services"]["serviceAccountsEnabled"] is True
     assert REVENDEUR in clients, f"client {REVENDEUR} absent du realm"
