@@ -1,10 +1,11 @@
-"""Workflow de déploiement de la démo et absence de secret dans la CI (BIL-F29, E4, E5, CA3)."""
+"""Workflow de déploiement de la démo et absence de secret dans la CI (BIL-F29, E4, E5, CA3).
+
+BIL-017 : .env.prod est écrit une fois sur la VM par scripts/vps-env.sh et ne transite plus par
+GitHub ; le workflow ne fait qu'y poser le tag d'images, puis relance la plateforme par SSH.
+"""
 
 import json
-import os
 import re
-import secrets
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -14,23 +15,31 @@ RACINE = Path(__file__).resolve().parents[2]
 WORKFLOWS = RACINE / ".github" / "workflows"
 DEPLOIEMENT = WORKFLOWS / "deploiement.yml"
 CI = WORKFLOWS / "ci.yml"
-COMPOSE_PROD = RACINE / "compose.prod.yaml"
 JOB_DEPLOIEMENT = "deployer"
 DOSSIER_VPS = "/opt/billetterie"
 PLATEFORMES = {"linux/amd64", "linux/arm64"}
-DOCKERFILES = {"services/echo/Dockerfile", "infra/verificateur/Dockerfile", "frontend/Dockerfile"}
+COMPOSE_PROD = RACINE / "compose.prod.yaml"
+VPS_ENV = RACINE / "scripts" / "vps-env.sh"
+SERVICES = (
+    "echo",
+    "catalogue",
+    "billets",
+    "commandes",
+    "file-attente",
+    "paiements",
+    "notifications",
+)
+DOCKERFILES = {
+    "infra/verificateur/Dockerfile",
+    "frontend/Dockerfile",
+    *(f"services/{service}/Dockerfile" for service in SERVICES),
+}
 JOBS_DE_TEST = ("lint", "types", "unit", "integration", "contract", "frontend", "images")
 EXPRESSION_SECRET = re.compile(r"\$\{\{\s*(secrets\.[A-Za-z0-9_]+|github\.token)\s*\}\}")
 MATRICE = re.compile(r"\$\{\{\s*matrix\.(\w+)\s*\}\}")
 MOTS_SENSIBLES = ("password", "key", "token", "ssh-key", "known_hosts")
 MOTIF_TAG = "^sha-[0-9a-f]{7,40}$"
 ENTREE_TAG = re.compile(r"(github\.event\.)?inputs\.tag\b")
-# Faux `ssh` : chaque appel garde ses arguments et son entrée standard dans $SORTIE/appel.*.
-FAUX_SSH = """#!/bin/sh
-appel=$(mktemp -d "$SORTIE/appel.XXXXXX")
-printf '%s' "$*" > "$appel/arguments"
-cat > "$appel/entree"
-"""
 
 
 def _charger(fichier: Path) -> dict[str, Any]:
@@ -130,7 +139,9 @@ def test_le_deploiement_ne_part_que_de_main() -> None:
 # --- E5 : images ----------------------------------------------------------------------------------
 
 
-def test_le_deploiement_construit_echo_le_verificateur_et_le_front_pour_amd64_et_arm64() -> None:
+def test_le_deploiement_construit_les_services_le_verificateur_et_le_front_multiplateforme() -> (
+    None
+):
     constructions = _constructions()
 
     assert sorted(_dockerfile(c) for c in constructions) == sorted(DOCKERFILES)
@@ -190,20 +201,26 @@ def test_le_deploiement_accepte_un_tag_pour_revenir_en_arriere() -> None:
 
 def test_le_deploiement_applique_les_migrations_avant_de_relancer_les_services() -> None:
     texte = _texte_job(_jobs()[JOB_DEPLOIEMENT])
-    migration = re.search(
-        r"alembic upgrade head|docker compose[^\n]*run --rm echo-migrations", texte
-    )
-    relance = re.search(r"docker compose[^\n]*\bup -d\b", texte)
+    services = _charger(COMPOSE_PROD)["services"]
 
-    assert migration, "aucune étape ne lance les migrations"
-    assert relance, "aucune étape ne lance docker compose up -d"
-    assert migration.start() < relance.start(), "les migrations doivent précéder up -d"
+    assert re.search(r"docker compose[^\n]*\bup -d\b", texte), "docker compose up -d absent"
+    assert "catalogue-migrations" in services, "les migrations doivent être des conteneurs compose"
+    for service in SERVICES:
+        if f"{service}-migrations" not in services:
+            continue
+        dependances = services[service].get("depends_on") or {}
+        condition = (dependances.get(f"{service}-migrations") or {}).get("condition")
+        assert condition == "service_completed_successfully", (
+            f"{service} doit attendre ses migrations"
+        )
 
 
 def test_le_deploiement_relance_la_plateforme_par_ssh_avec_compose_pull_et_up() -> None:
     texte = _texte_job(_jobs()[JOB_DEPLOIEMENT])
-    tirage = re.search(r"docker compose -f compose\.prod\.yaml pull", texte)
-    relance = re.search(r"docker compose -f compose\.prod\.yaml[^\n]*\bup -d\b", texte)
+    # Options éventuelles (--env-file ...) entre le fichier compose et la sous-commande.
+    compose = r"docker compose -f compose\.prod\.yaml(?:\s+--[\w-]+\s+\S+)*\s+"
+    tirage = re.search(compose + r"pull\b", texte)
+    relance = re.search(compose + r"up -d\b", texte)
 
     assert re.search(r"\bssh\b", texte), "la plateforme doit être relancée par SSH"
     assert DOSSIER_VPS in texte, f"les commandes doivent viser {DOSSIER_VPS}"
@@ -223,19 +240,25 @@ def test_la_cle_ssh_et_l_hote_viennent_des_secrets() -> None:
     assert not re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b", brut), "adresse IP en clair"
 
 
-def test_les_secrets_vont_au_vps_par_l_entree_standard() -> None:
+def test_le_jeton_ghcr_va_au_vps_par_l_entree_standard() -> None:
     texte = _texte_job(_jobs()[JOB_DEPLOIEMENT])
-    ecriture_distante = r"(cat\s*>|tee\b|/dev/stdin)[^\n]*\.env\.prod\b"
-    par_tube = re.search(r"\|\s*ssh\b[^\n]*" + ecriture_distante, texte)
-    par_redirection = re.search(r"\bssh\b[^\n]*" + ecriture_distante + r"[^\n]*<", texte)
-    par_copie = re.search(r"\bscp\b[^\n]*\.env\.prod\b", texte)
 
-    assert par_tube or par_redirection or par_copie, (
-        ".env.prod doit être transmis par l'entrée standard de ssh (ou scp)"
+    assert re.search(r"\$\{?GHCR_TOKEN\b[^\n]*\|\s*ssh\b[^\n]*--password-stdin", texte), (
+        "le jeton GHCR doit être transmis par l'entrée standard de ssh"
     )
-    assert not re.search(r"\bssh\b[^\n]*echo[^\n]*>\s*[^\n]*\.env\.prod", texte), (
-        ".env.prod écrit en argument de commande ssh"
-    )
+
+
+def test_le_workflow_n_ecrit_aucun_secret_dans_env_prod() -> None:
+    texte = _texte_job(_jobs()[JOB_DEPLOIEMENT])
+    lignes = [ligne for ligne in texte.splitlines() if ".env.prod" in ligne]
+
+    assert lignes, "le workflow doit lire .env.prod déjà présent sur la VM"
+    for ligne in lignes:
+        assert not re.search(r"(cat\s*>|\btee\b|>>?)[^\n]*\.env\.prod", ligne), ligne
+        for modification in re.findall(r"sed -i '([^']*)'", ligne):
+            assert modification == "s/^IMAGE_TAG=.*/IMAGE_TAG=$IMAGE_TAG/", (
+                f"seul IMAGE_TAG peut être modifié dans .env.prod : {modification}"
+            )
 
 
 # --- CA3 : secrets du workflow --------------------------------------------------------------------
@@ -329,65 +352,18 @@ def test_l_entree_tag_est_validee_avant_tout_usage() -> None:
     )
 
 
-def test_les_valeurs_de_env_prod_sont_entre_guillemets_simples(
-    tmp_path: Path, shell_posix: str, path_posix: str
-) -> None:
-    etape = next(
-        (e for e in _etapes_deploiement() if ".env.prod" in str(e.get("run", "")) and e.get("env")),
-        None,
-    )
-    assert etape is not None, "aucune étape n'écrit .env.prod depuis env:"
-    # Valeurs synthétiques ; le `$` ne doit jamais être interprété une fois dans .env.prod.
-    valeurs = {nom: f"v{secrets.token_urlsafe(12)}$PAS_INTERPOLE" for nom in etape["env"]}
-    outils = tmp_path / "outils"
-    sortie = tmp_path / "sortie"
-    outils.mkdir()
-    sortie.mkdir()
-    faux_ssh = outils / "ssh"
-    faux_ssh.write_text(FAUX_SSH, encoding="utf-8", newline="\n")
-    faux_ssh.chmod(0o755)
-    script = tmp_path / "ecrire_env_prod.sh"
-    script.write_text(str(etape["run"]), encoding="utf-8", newline="\n")
-    environnement = {
-        **os.environ,
-        **valeurs,
-        "SORTIE": sortie.as_posix(),
-        "PATH": f"{outils}{os.pathsep}{path_posix}",
-    }
-
-    resultat = subprocess.run(
-        [shell_posix, "-e", script.as_posix()],
-        env=environnement,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-
-    assert resultat.returncode == 0, resultat.stderr
-    appels = [
-        appel
-        for appel in sortie.iterdir()
-        if ".env.prod" in (appel / "arguments").read_text(encoding="utf-8")
-    ]
-    assert len(appels) == 1, "un seul appel ssh doit écrire .env.prod"
-    lignes = [
-        ligne
-        for ligne in (appels[0] / "entree").read_text(encoding="utf-8").splitlines()
-        if ligne.strip()
-    ]
-    assert lignes, ".env.prod vide"
-    for ligne in lignes:
-        assert re.fullmatch(r"[A-Z][A-Z0-9_]*='[^']*'", ligne), f"valeur sans guillemets : {ligne}"
-    ecrites = dict(ligne.split("=", 1) for ligne in lignes)
-    for nom, valeur in valeurs.items():
-        if nom in ecrites:
-            assert ecrites[nom] == f"'{valeur}'", nom
-
-
 def test_env_prod_recoit_des_droits_600_explicites() -> None:
-    texte = _texte_job(_jobs()[JOB_DEPLOIEMENT])
+    script = VPS_ENV.read_text(encoding="utf-8")
 
-    assert re.search(r"chmod 0?600 (/opt/billetterie/)?\.env\.prod\b", texte), (
+    assert re.search(r'^FICHIER="\.env\.prod"$', script, re.MULTILINE), "vps-env.sh écrit .env.prod"
+    assert re.search(r"^umask 077$", script, re.MULTILINE), "umask 077 absent avant l'écriture"
+    assert re.search(r'^chmod 600 "\$FICHIER"$', script, re.MULTILINE), (
         f"chmod 600 explicite absent pour {DOSSIER_VPS}/.env.prod"
     )
+    assert "set -x" not in script
+
+
+def test_env_prod_n_est_jamais_ecrase() -> None:
+    script = VPS_ENV.read_text(encoding="utf-8")
+
+    assert re.search(r'if \[ -e "\$FICHIER" \]', script), "vps-env.sh doit refuser d'écraser"

@@ -45,12 +45,18 @@ def test_les_variables_sensibles_de_prod_sont_toutes_interpolees() -> None:
 
     assert ("echo", "DATABASE_URL") in sensibles, "echo doit lire sa base dans DATABASE_URL"
     for (service, nom), valeur in sensibles.items():
+        if nom.endswith("URL") and not re.search(r"@|password=|user=", valeur, re.IGNORECASE):
+            # BIL-017 : une URL sans identifiant (KC_DB_URL vers le Postgres interne) n'est pas
+            # un secret ; utilisateur et mot de passe passent alors par des variables à part.
+            continue
         assert INTERPOLATION_OBLIGATOIRE.search(valeur), f"{service}.{nom} : valeur littérale"
         reste = INTERPOLATION_OBLIGATOIRE.sub("", valeur)
         if nom.endswith("URL"):
-            # Une URL peut garder schéma et hôte en clair, jamais ses identifiants.
+            # Une URL peut garder schéma, hôte et nom d'utilisateur en clair (BIL-017 : Postgres
+            # interne de la VM), jamais son mot de passe.
             identifiants = re.match(r"^[a-z0-9+]+://([^@/]*)@", reste)
-            assert identifiants is None or identifiants.group(1) in ("", ":"), f"{service}.{nom}"
+            mot_de_passe = identifiants.group(1).partition(":")[2] if identifiants else ""
+            assert mot_de_passe == "", f"{service}.{nom} : mot de passe en clair"
         else:
             assert reste == "", f"{service}.{nom} : valeur littérale"
 
